@@ -342,20 +342,90 @@ for npi, match_data in npi_best_match.items():
             if matching >= 3:
                 addr_match = "✓ PARTIAL"
     
-    # Name match
+    # Name match - compare full normalized names
     name_match = ""
     if best_cms is not None:
         nppes_name = nppes_row.get("NPPES_NAME_NORM", "") if pd.notna(nppes_row.get("NPPES_NAME_NORM", "")) else ""
         cms_name = best_cms.get("CMS_NAME_NORM", "") if pd.notna(best_cms.get("CMS_NAME_NORM", "")) else ""
         if nppes_name and cms_name:
-            nppes_parts = str(nppes_name).split()
-            cms_parts = str(cms_name).split()
-            if nppes_parts and cms_parts and nppes_parts[0] == cms_parts[0]:
-                name_match = "✓"
+            # Exact match
+            if nppes_name == cms_name:
+                name_match = "✓ EXACT"
+            else:
+                # Split both names into tokens
+                nppes_tokens = set(str(nppes_name).split())
+                cms_tokens = set(str(cms_name).split())
+                
+                # Check if all CMS tokens are in NPPES tokens (full name match)
+                if cms_tokens and cms_tokens.issubset(nppes_tokens):
+                    name_match = "✓ MATCH"
+                # Check if at least first and last name tokens match
+                elif len(nppes_tokens) >= 2 and len(cms_tokens) >= 2:
+                    # Get first and last tokens from each
+                    nppes_list = str(nppes_name).split()
+                    cms_list = str(cms_name).split()
+                    first_match = nppes_list[0] == cms_list[0]
+                    last_match = nppes_list[-1] == cms_list[-1]
+                    if first_match and last_match:
+                        name_match = "✓ PARTIAL"
+                    elif first_match or last_match:
+                        name_match = "~ ONE NAME"
     
     # Assign status
     status = assign_status(best_score, second_score, cms_count)
     score_diff = best_score - second_score
+    
+    # Generate review notes
+    review_notes = []
+    
+    # Check for missing CMS record
+    if cms_count == 0:
+        review_notes.append("NO CMS RECORD FOUND")
+    elif best_cms is None:
+        review_notes.append("MISSING CMS DATA")
+    
+    # Check for state mismatch (gap in records)
+    if best_cms is not None and cms_count > 0:
+        nppes_state = nppes_row.get("State", "").strip()
+        cms_state = best_cms.get("State", "").strip() if best_cms is not None else ""
+        if nppes_state and cms_state and nppes_state != cms_state:
+            review_notes.append(f"STATE MISMATCH: NPPES={nppes_state} vs CMS={cms_state}")
+    
+    # Check for missing match fields
+    match_fields_missing = []
+    if best_cms is not None:
+        if not state_match:
+            match_fields_missing.append("State")
+        if not zip_match:
+            match_fields_missing.append("ZIP")
+        if not phone_match:
+            match_fields_missing.append("Phone")
+    
+    if match_fields_missing:
+        review_notes.append(f"GAPS IN MATCHES: {', '.join(match_fields_missing)}")
+    
+    # Check for low confidence
+    if best_score < 50 and cms_count > 0:
+        review_notes.append(f"LOW CONFIDENCE SCORE: {best_score}")
+    
+    # Check for multiple candidates
+    if score_diff <= 9 and cms_count > 1:
+        review_notes.append(f"MULTIPLE CANDIDATES WITHIN 9 POINTS: {cms_count} CMS records")
+    
+    # Check for name mismatch or partial match
+    if best_cms is not None:
+        if name_match == "~ ONE NAME":
+            review_notes.append("NAME MISMATCH: Only one name component matches")
+        elif name_match == "" and best_cms is not None:
+            nppes_name = nppes_row.get("Provider Name", "").strip()
+            cms_first = best_cms.get("Provider First Name", "").strip()
+            cms_last = best_cms.get("Provider Last Name", "").strip()
+            cms_full = f"{cms_last} {cms_first}".strip()
+            review_notes.append(f"NAME MISMATCH: NPPES='{nppes_name}' vs CMS='{cms_full}'")
+        elif name_match == "✓ PARTIAL":
+            review_notes.append("NAME PARTIAL MATCH: First and last names match but may differ in middle names")
+    
+    notes_text = "; ".join(review_notes) if review_notes else ""
     
     best_matches_rows.append({
         "NPI": npi,
@@ -383,7 +453,7 @@ for npi, match_data in npi_best_match.items():
         "Second Best Score": second_score,
         "Score Difference": score_diff,
         "Review Status": status,
-        "Review Notes": ""
+        "Review Notes": notes_text
     })
 
 best_matches_df = pd.DataFrame(best_matches_rows)
@@ -401,8 +471,8 @@ for candidate in scored_candidates:
     
     all_scored_rows.append({
         "NPI": candidate["NPI"],
-        "NPPES Provider": nppes.get("Provider Last Name", "") + ", " + nppes.get("Provider First Name", ""),
-        "CMS Provider": cms.get("Provider Last Name", "") + ", " + cms.get("Provider First Name", ""),
+        "NPPES Provider": nppes.get("Provider Name", ""),
+        "CMS Provider": cms.get("Provider First Name", "") + " " + cms.get("Provider Last Name", ""),
         "CMS Address": cms.get("adr_ln_1", ""),
         "CMS City": cms.get("City/Town", ""),
         "CMS State": cms.get("State", ""),
