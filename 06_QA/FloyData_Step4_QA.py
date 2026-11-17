@@ -22,28 +22,26 @@ df = pd.read_excel(MASTER_PROVIDER_FILE, dtype={"NPI": str, "Practice ZIP5": str
 # UTILITY FUNCTIONS
 # ============================================================================
 
-def validate_npi_checkdigit(npi_str):
-    """Validate NPI check digit using Luhn algorithm."""
-    npi = str(npi_str).strip()
-    
-    if not npi or len(npi) != 10:
-        return False, "Invalid length"
-    
-    if not npi.isdigit():
-        return False, "Non-numeric characters"
-    
-    digits = [int(d) for d in npi]
-    doubler = [1, 2] * 5
-    total = sum(
-        (digit * doubler[i] // 10) + (digit * doubler[i] % 10)
-        for i, digit in enumerate(digits[:-1])
-    )
-    
-    check_digit = (10 - (total % 10)) % 10
-    if digits[-1] != check_digit:
-        return False, f"Check digit mismatch (expected {check_digit}, got {digits[-1]})"
-    
-    return True, "Valid"
+def validate_npi_checkdigit(npi):
+    """Validate a 10-digit NPI with the 80840 Luhn prefix."""
+    npi = str(npi).strip()
+
+    if not npi.isdigit() or len(npi) != 10:
+        return False, "Invalid length or non-numeric characters"
+
+    full_number = "80840" + npi
+    total = 0
+
+    for position, char in enumerate(reversed(full_number)):
+        digit = int(char)
+        if position % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+
+    is_valid = total % 10 == 0
+    return is_valid, "Valid" if is_valid else "Check digit validation failed"
 
 
 def validate_address_completeness(street, city, state, zip5):
@@ -214,12 +212,14 @@ qa_tests.append({
 
 # Test 4: Georgia
 ga_check = df["Practice State"].apply(lambda x: is_georgia(x))
+invalid_states = (~ga_check).sum()
+status = "PASS" if invalid_states == 0 else "FAIL"
 qa_tests.append({
     "Metric": "Practice State is Georgia",
     "Expected": 500,
     "Actual": ga_check.sum(),
-    "Status": "PASS",
-    "Affected Records": (~ga_check).sum()
+    "Status": status,
+    "Affected Records": invalid_states
 })
 
 # Test 5: Address Completeness
