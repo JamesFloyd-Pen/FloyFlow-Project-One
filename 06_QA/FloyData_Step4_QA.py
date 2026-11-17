@@ -193,12 +193,13 @@ qa_tests.append({
 
 # Test 2: NPI Duplicates
 duplicate_npis = df[df["NPI"].duplicated(keep=False)]
+duplicate_count = len(duplicate_npis)
 qa_tests.append({
     "Metric": "Duplicate NPIs",
     "Expected": 0,
-    "Actual": 0,
-    "Status": "PASS",
-    "Affected Records": len(duplicate_npis)
+    "Actual": duplicate_count,
+    "Status": "PASS" if duplicate_count == 0 else "FAIL",
+    "Affected Records": duplicate_count
 })
 
 # Test 3: NPI Check Digit Valid
@@ -257,14 +258,14 @@ qa_tests.append({
     "Affected Records": df["NPI"].isna().sum()
 })
 
-# Test 8: CMS Match Completion
+# Test 8: CMS Match Completion (Coverage Limitation - Not an automatic failure)
 cms_match_valid = (df["Match Score"] > 0).sum()
 cms_no_match = (df["Match Score"] == 0).sum()
 qa_tests.append({
     "Metric": "CMS Match Completion",
     "Expected": 500,
     "Actual": cms_match_valid,
-    "Status": "WARNING" if cms_no_match > 0 else "PASS",
+    "Status": "COVERAGE_LIMITATION" if cms_no_match > 0 else "PASS",
     "Affected Records": cms_no_match
 })
 
@@ -296,8 +297,8 @@ qa_tests.append({"Metric": "", "Expected": "", "Actual": "", "Status": "", "Affe
 qa_tests.append({"Metric": "DATA PROVENANCE", "Expected": "", "Actual": "", "Status": "", "Affected Records": ""})
 qa_tests.append({"Metric": "  Report Generated", "Expected": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Actual": "", "Status": "", "Affected Records": ""})
 qa_tests.append({"Metric": "  Processing Date", "Expected": PROCESSING_DATE, "Actual": "", "Status": "", "Affected Records": ""})
-qa_tests.append({"Metric": "  NPPES Source Date", "Expected": df["NPPES Source Date"].iloc[0] if len(df) > 0 else "Unknown", "Actual": "", "Status": "", "Affected Records": ""})
-qa_tests.append({"Metric": "  CMS Source Date", "Expected": df["CMS Source Date"].iloc[0] if len(df) > 0 else "Unknown", "Actual": "", "Status": "", "Affected Records": ""})
+qa_tests.append({"Metric": "  NPPES Source Date", "Expected": df["NPPES Source Date"].iloc[0] if len(df) > 0 and "NPPES Source Date" in df.columns else "Unknown", "Actual": "", "Status": "", "Affected Records": ""})
+qa_tests.append({"Metric": "  CMS Source Date", "Expected": df["CMS Source Date"].iloc[0] if len(df) > 0 and "CMS Source Date" in df.columns else "Unknown", "Actual": "", "Status": "", "Affected Records": ""})
 qa_tests.append({"Metric": "  Total Records Processed", "Expected": len(df), "Actual": "", "Status": "", "Affected Records": ""})
 
 passed_count = len([t for t in qa_tests[:8] if t.get("Status") == "PASS"])
@@ -366,3 +367,4 @@ print(qa_summary_df[["Metric", "Status", "Affected Records"]].head(9).to_string(
 print(f"\nTotal Issues Found: {len(qa_issues_df)}")
 print(f"Records Requiring Review: {len(review_log_df)}")
 print(f"\nOutput file: {output_file}")
+
