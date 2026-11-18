@@ -18,6 +18,15 @@ if not os.path.exists(OUTPUT_DIR):
 
 df = pd.read_excel(MASTER_PROVIDER_FILE, dtype={"NPI": str, "Practice ZIP5": str})
 
+# Load exception log if available
+EXCEPTION_LOG_FILE = "../04_Exception Queue/ExceptionLog.xlsx"
+exceptions_df = None
+if os.path.exists(EXCEPTION_LOG_FILE):
+    try:
+        exceptions_df = pd.read_excel(EXCEPTION_LOG_FILE, dtype={"NPI": str})
+    except Exception as e:
+        print(f"Warning: Could not load exception log: {e}")
+
 # ============================================================================
 # UTILITY FUNCTIONS
 # ============================================================================
@@ -89,9 +98,9 @@ check_failure_rate = npi_check_failures / len(df)
 for idx, row in df.iterrows():
     npi = row["NPI"]
     
-    # Check digit validation (only flag if <5% fail)
+    # Check digit validation - FAIL if ANY NPI is invalid (remove 5% threshold)
     valid_check, reason = validate_npi_checkdigit(npi)
-    if not valid_check and check_failure_rate <= 0.05:
+    if not valid_check:
         qa_issues.append({
             "NPI": npi,
             "Provider Name": row["Provider Name"],
@@ -160,6 +169,20 @@ for idx, row in df.iterrows():
             "Specialty": row["Specialty"]
         })
 
+# Add duplicate NPI records to QA_ISSUES
+duplicate_npis = df[df["NPI"].duplicated(keep=False)]
+for idx, row in duplicate_npis.iterrows():
+    qa_issues.append({
+        "NPI": row["NPI"],
+        "Provider Name": row["Provider Name"],
+        "Issue Type": "Duplicate NPI",
+        "Field": "NPI",
+        "Problem": f"NPI appears multiple times in dataset",
+        "Current Value": row["NPI"],
+        "Severity": "HIGH",
+        "Specialty": row["Specialty"]
+    })
+
 qa_issues_df = pd.DataFrame(qa_issues) if qa_issues else pd.DataFrame(columns=[
     "NPI", "Provider Name", "Issue Type", "Field", "Problem", "Current Value", "Severity", "Specialty"
 ])
@@ -202,12 +225,12 @@ qa_tests.append({
     "Affected Records": duplicate_count
 })
 
-# Test 3: NPI Check Digit Valid
+# Test 3: NPI Check Digit Valid - FAIL if ANY invalid
 qa_tests.append({
     "Metric": "NPI Check Digit Valid",
-    "Expected": 500,
+    "Expected": len(df),
     "Actual": check_digit_results.sum(),
-    "Status": "PASS" if npi_check_failures == 0 else ("FAIL" if check_failure_rate > 0.05 else "WARNING"),
+    "Status": "PASS" if npi_check_failures == 0 else "FAIL",
     "Affected Records": npi_check_failures
 })
 
@@ -231,31 +254,34 @@ address_completeness = df.apply(
     )[0],
     axis=1
 )
+address_incomplete_count = (~address_completeness).sum()
 qa_tests.append({
     "Metric": "Address Completeness",
-    "Expected": 500,
+    "Expected": len(df),
     "Actual": address_completeness.sum(),
-    "Status": "PASS",
-    "Affected Records": (~address_completeness).sum()
+    "Status": "PASS" if address_incomplete_count == 0 else "FAIL",
+    "Affected Records": address_incomplete_count
 })
 
 # Test 6: ZIP5 Format
 zip_validity = df["Practice ZIP5"].apply(lambda x: validate_zip5_format(x)[0])
+zip_invalid_count = (~zip_validity).sum()
 qa_tests.append({
     "Metric": "Practice ZIP5 Format",
-    "Expected": 500,
+    "Expected": len(df),
     "Actual": zip_validity.sum(),
-    "Status": "PASS",
-    "Affected Records": (~zip_validity).sum()
+    "Status": "PASS" if zip_invalid_count == 0 else "FAIL",
+    "Affected Records": zip_invalid_count
 })
 
 # Test 7: No Missing NPIs
+missing_npi_count = df["NPI"].isna().sum()
 qa_tests.append({
     "Metric": "No Missing NPIs",
     "Expected": 0,
-    "Actual": 0,
-    "Status": "PASS",
-    "Affected Records": df["NPI"].isna().sum()
+    "Actual": missing_npi_count,
+    "Status": "PASS" if missing_npi_count == 0 else "FAIL",
+    "Affected Records": missing_npi_count
 })
 
 # Test 8: CMS Match Completion (Coverage Limitation - Not an automatic failure)
@@ -263,10 +289,43 @@ cms_match_valid = (df["Match Score"] > 0).sum()
 cms_no_match = (df["Match Score"] == 0).sum()
 qa_tests.append({
     "Metric": "CMS Match Completion",
-    "Expected": 500,
+    "Expected": len(df),
     "Actual": cms_match_valid,
     "Status": "COVERAGE_LIMITATION" if cms_no_match > 0 else "PASS",
     "Affected Records": cms_no_match
+})
+
+# Test 9: Reconciliation Integrity - BEST_MATCHES
+best_matches_col = "BEST_MATCHED_RECORD" if "BEST_MATCHED_RECORD" in df.columns else None
+best_matches_present = df[best_matches_col].notna().sum() if best_matches_col else 0
+qa_tests.append({
+    "Metric": "BEST_MATCHES Integrity",
+    "Expected": len(df),
+    "Actual": best_matches_present,
+    "Status": "PASS" if (best_matches_col and best_matches_present == len(df)) else "WARNING",
+    "Affected Records": len(df) - best_matches_present if best_matches_col else len(df)
+})
+
+# Test 10: Reconciliation Integrity - ALL_SCORED_CANDIDATES
+all_scored_col = "ALL_SCORED_CANDIDATES" if "ALL_SCORED_CANDIDATES" in df.columns else None
+all_scored_present = df[all_scored_col].notna().sum() if all_scored_col else 0
+qa_tests.append({
+    "Metric": "ALL_SCORED_CANDIDATES Integrity",
+    "Expected": len(df),
+    "Actual": all_scored_present,
+    "Status": "PASS" if (all_scored_col and all_scored_present == len(df)) else "WARNING",
+    "Affected Records": len(df) - all_scored_present if all_scored_col else len(df)
+})
+
+# Test 11: Reconciliation Integrity - EXCEPTION_QUEUE
+exception_col = "EXCEPTION_QUEUE" if "EXCEPTION_QUEUE" in df.columns else None
+exception_present = df[exception_col].notna().sum() if exception_col else 0
+qa_tests.append({
+    "Metric": "EXCEPTION_QUEUE Integrity",
+    "Expected": len(df),
+    "Actual": exception_present,
+    "Status": "PASS" if (exception_col and exception_present == len(df)) else "WARNING",
+    "Affected Records": len(df) - exception_present if exception_col else len(df)
 })
 
 # Blank separator
@@ -339,7 +398,7 @@ for idx, row in df.iterrows():
             "Review Date": review_date if pd.notna(review_date) else "Not Reviewed",
             "Resolution Reason": resolution_reason if pd.notna(resolution_reason) else "Awaiting Review",
             "Issue Count": len(qa_issues_df[qa_issues_df["NPI"] == row["NPI"]]),
-            "Processing Date": row.get("Processing Date", PROCESSING_DATE),
+            "Processing Date": PROCESSING_DATE,
             "NPPES Source Date": row.get("NPPES Source Date", "Unknown"),
             "CMS Source Date": row.get("CMS Source Date", "Unknown")
         })
@@ -351,7 +410,7 @@ review_log_df = pd.DataFrame(review_log) if review_log else pd.DataFrame(columns
 ])
 
 # ============================================================================
-# EXPORT TO EXCEL (3 sheets)
+# EXPORT TO EXCEL (4 sheets)
 # ============================================================================
 
 output_file = os.path.join(OUTPUT_DIR, f"FloyData_QA_Report_{PROCESSING_DATE}.xlsx")
@@ -360,6 +419,8 @@ with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
     qa_summary_df.to_excel(writer, sheet_name="QA_SUMMARY", index=False)
     qa_issues_df.to_excel(writer, sheet_name="QA_ISSUES", index=False)
     review_log_df.to_excel(writer, sheet_name="QA_REVIEW_LOG", index=False)
+    if exceptions_df is not None and len(exceptions_df) > 0:
+        exceptions_df.to_excel(writer, sheet_name="EXCEPTION_LOG", index=False)
 
 print(f"[SUCCESS] QA Report generated: {output_file}")
 print(f"\nQA Summary (Tests):")
