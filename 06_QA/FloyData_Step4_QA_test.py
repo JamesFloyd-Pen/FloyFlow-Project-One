@@ -174,6 +174,161 @@ def is_georgia(state_val):
     return str(state_val).strip().upper() == "GA"
 
 
+def validate_cms_record_count_agreement(npi, master_cms_count, all_scored_df):
+    """
+    Compare CMS Record Count from MASTER_PROVIDER_DATASET against actual
+    number of rows in ALL_SCORED_CANDIDATES for this NPI.
+    
+    For each provider, verify that the CMS Record Count field matches
+    the actual number of candidate records in ALL_SCORED_CANDIDATES.
+    
+    Returns: tuple (is_valid, details_dict)
+        is_valid: True if counts match or provider has zero CMS records
+        details_dict: {
+            'npi': NPI,
+            'master_count': CMS Record Count from master dataset,
+            'actual_count': Number of rows in ALL_SCORED_CANDIDATES,
+            'status': 'MATCH' | 'MISMATCH' | 'NO_CANDIDATES',
+            'issue': Description if mismatch
+        }
+    """
+    result = {
+        'npi': npi,
+        'master_count': master_cms_count,
+        'actual_count': 0,
+        'status': 'MATCH',
+        'issue': None
+    }
+    
+    # If master dataset shows zero CMS records, provider shouldn't be in ALL_SCORED_CANDIDATES
+    if pd.isna(master_cms_count) or master_cms_count == 0:
+        result['status'] = 'NO_CANDIDATES'
+        if all_scored_df is not None and npi in all_scored_df["NPI"].values:
+            candidates = all_scored_df[all_scored_df["NPI"] == npi]
+            result['actual_count'] = len(candidates)
+            result['status'] = 'MISMATCH'
+            result['issue'] = f"Master says 0 CMS records, but found {len(candidates)} in ALL_SCORED_CANDIDATES"
+            return False, result
+        return True, result
+    
+    # Provider has CMS records - verify count matches
+    if all_scored_df is not None and npi in all_scored_df["NPI"].values:
+        candidates = all_scored_df[all_scored_df["NPI"] == npi]
+        actual_count = len(candidates)
+        result['actual_count'] = actual_count
+        
+        if actual_count != master_cms_count:
+            result['status'] = 'MISMATCH'
+            result['issue'] = f"CMS Record Count mismatch: Master={master_cms_count}, Actual={actual_count}"
+            return False, result
+    else:
+        # Provider has CMS records in master but missing from ALL_SCORED_CANDIDATES
+        result['actual_count'] = 0
+        result['status'] = 'MISMATCH'
+        result['issue'] = f"Master says {master_cms_count} CMS records, but NPI missing from ALL_SCORED_CANDIDATES"
+        return False, result
+    
+    return True, result
+
+
+def validate_rank1_candidate_agreement(npi, best_match_score, best_match_address, 
+                                       all_scored_df, best_matches_df):
+    """
+    Verify that the rank-1 (best) candidate in ALL_SCORED_CANDIDATES
+    agrees with the best match data in BEST_MATCHES sheet.
+    
+    Checks:
+    1. Rank-1 candidate exists for this NPI
+    2. Rank-1 score matches Best Match Score from BEST_MATCHES
+    3. Rank-1 address matches Best Address from BEST_MATCHES (if available)
+    
+    Returns: tuple (is_valid, details_dict)
+        is_valid: True if rank-1 matches best match data
+        details_dict: {
+            'npi': NPI,
+            'has_rank1': Boolean,
+            'rank1_score': Rank-1 score (if exists),
+            'best_match_score': Score from BEST_MATCHES,
+            'score_match': Boolean,
+            'rank1_address': Rank-1 address (if exists),
+            'best_match_address': Address from BEST_MATCHES,
+            'address_match': Boolean (None if data missing),
+            'status': 'AGREEMENT' | 'SCORE_MISMATCH' | 'ADDRESS_MISMATCH' | 'NO_RANK1' | 'NO_BEST_MATCH',
+            'issue': Description if mismatch
+        }
+    """
+    result = {
+        'npi': npi,
+        'has_rank1': False,
+        'rank1_score': None,
+        'best_match_score': best_match_score,
+        'score_match': False,
+        'rank1_address': None,
+        'best_match_address': best_match_address,
+        'address_match': None,
+        'status': 'AGREEMENT',
+        'issue': None
+    }
+    
+    # Check if best match data exists
+    if pd.isna(best_match_score):
+        result['status'] = 'NO_BEST_MATCH'
+        result['issue'] = "Best Match Score is missing or null"
+        return False, result
+    
+    # Find rank-1 candidate in ALL_SCORED_CANDIDATES
+    if all_scored_df is None or npi not in all_scored_df["NPI"].values:
+        result['status'] = 'NO_RANK1'
+        result['issue'] = "NPI not found in ALL_SCORED_CANDIDATES"
+        return False, result
+    
+    candidates = all_scored_df[all_scored_df["NPI"] == npi]
+    rank1 = candidates[candidates["Candidate Rank"] == 1]
+    
+    if len(rank1) == 0:
+        result['status'] = 'NO_RANK1'
+        result['issue'] = "No rank-1 candidate found in ALL_SCORED_CANDIDATES"
+        return False, result
+    
+    if len(rank1) > 1:
+        result['status'] = 'NO_RANK1'
+        result['issue'] = f"Multiple rank-1 candidates found ({len(rank1)}), expected exactly 1"
+        return False, result
+    
+    result['has_rank1'] = True
+    rank1_row = rank1.iloc[0]
+    
+    # Compare scores
+    rank1_score = rank1_row.get("Score")
+    result['rank1_score'] = rank1_score
+    
+    if pd.notna(rank1_score) and rank1_score != best_match_score:
+        result['status'] = 'SCORE_MISMATCH'
+        result['score_match'] = False
+        result['issue'] = f"Rank-1 score ({rank1_score}) != Best Match Score ({best_match_score})"
+        return False, result
+    
+    result['score_match'] = True if pd.notna(rank1_score) else None
+    
+    # Compare addresses if available
+    rank1_address = rank1_row.get("Address")
+    result['rank1_address'] = rank1_address
+    
+    if pd.notna(rank1_address) and pd.notna(best_match_address):
+        rank1_addr_str = str(rank1_address).strip().upper()
+        best_addr_str = str(best_match_address).strip().upper()
+        
+        if rank1_addr_str != best_addr_str:
+            result['status'] = 'ADDRESS_MISMATCH'
+            result['address_match'] = False
+            result['issue'] = f"Rank-1 address mismatch: '{rank1_address}' vs '{best_match_address}'"
+            return False, result
+        
+        result['address_match'] = True
+    
+    return True, result
+
+
 def validate_reconciliation_consistency(master_npi, master_cms_count, best_matches_df, all_scored_df, exception_queue_df):
     """
     Validate that NPI data is consistent across all reconciliation worksheets.
@@ -497,6 +652,51 @@ for idx, row in df.iterrows():
                 "Severity": "HIGH" if "mismatch" in issue.lower() else "MEDIUM",
                 "Specialty": row["Specialty"],
                 "Source": "Reconciliation Validation"
+            })
+    
+    # NEW: Validate CMS Record Count agreement
+    # Compare CMS Record Count from MASTER_PROVIDER_DATASET against actual
+    # number of rows in ALL_SCORED_CANDIDATES for this NPI
+    if cms_record_count > 0:
+        is_valid, details = validate_cms_record_count_agreement(
+            npi, cms_record_count, all_scored_candidates_df
+        )
+        if not is_valid:
+            qa_issues.append({
+                "NPI": npi,
+                "Provider Name": row["Provider Name"],
+                "Issue Type": "CMS Record Count Mismatch",
+                "Field": "CMS Record Count",
+                "Problem": details['issue'],
+                "Current Value": f"Master Count: {details['master_count']}, Actual Count: {details['actual_count']}",
+                "Severity": "HIGH",
+                "Specialty": row["Specialty"],
+                "Source": "ALL_SCORED_CANDIDATES Validation"
+            })
+    
+    # NEW: Validate rank-1 candidate agreement with BEST_MATCHES
+    # Verify that the rank-1 (best) candidate in ALL_SCORED_CANDIDATES
+    # agrees with the best match data from BEST_MATCHES sheet
+    if best_matches_df is not None and npi in best_matches_df["NPI"].values:
+        best_match_row = best_matches_df[best_matches_df["NPI"] == npi].iloc[0]
+        best_match_score = best_match_row.get("Best Match Score")
+        best_match_address = best_match_row.get("Best Address")
+        
+        is_valid, details = validate_rank1_candidate_agreement(
+            npi, best_match_score, best_match_address,
+            all_scored_candidates_df, best_matches_df
+        )
+        if not is_valid:
+            qa_issues.append({
+                "NPI": npi,
+                "Provider Name": row["Provider Name"],
+                "Issue Type": f"Rank-1 Candidate {details['status']}",
+                "Field": "Best Match Selection",
+                "Problem": details['issue'],
+                "Current Value": f"Rank-1 Score: {details['rank1_score']}, Best Match Score: {details['best_match_score']}",
+                "Severity": "HIGH",
+                "Specialty": row["Specialty"],
+                "Source": "BEST_MATCHES Validation"
             })
 
 # Add duplicate NPI records to QA_ISSUES
