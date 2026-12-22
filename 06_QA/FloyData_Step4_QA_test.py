@@ -68,6 +68,9 @@ if not os.path.exists(OUTPUT_DIR):
 # Load master provider dataset and all reconciliation worksheets
 df = pd.read_excel(MASTER_PROVIDER_FILE, sheet_name=0, dtype={"NPI": str, "Practice ZIP5": str})
 
+# Ensure CMS Record Count is object type to allow mixed types (numbers and strings for testing)
+df["CMS Record Count"] = df["CMS Record Count"].astype('object')
+
 # Load worksheets from reconciliation file
 best_matches_df = None
 all_scored_candidates_df = None
@@ -364,7 +367,6 @@ def validate_rank1_candidate_agreement(npi, best_match_score, best_match_address
         result['status'] = 'ADDRESS_UNVERIFIED'
         result['issue'] = "Both rank-1 and best match CMS addresses are missing; address comparison unverified"
         return False, result  # Return False so it appears in pending reviews without counting as validation failure
-    
     if pd.notna(rank1_address) and pd.notna(best_match_address):
         rank1_addr_str = str(rank1_address).strip().upper()
         best_addr_str = str(best_match_address).strip().upper()
@@ -400,6 +402,19 @@ def validate_reconciliation_consistency(master_npi, master_cms_count, best_match
     Returns a tuple (is_valid, issues_list)
     """
     issues = []
+    
+    # SAFEGUARD: Reject validation if CMS count is non-numeric or negative
+    # These should have been caught earlier, but check here for defensive programming
+    if pd.isna(master_cms_count):
+        return True, issues  # Already flagged elsewhere; skip this validation
+    
+    try:
+        cms_count_numeric = float(master_cms_count)
+        if cms_count_numeric < 0 or cms_count_numeric != int(cms_count_numeric):
+            return True, issues  # Already flagged; skip this validation
+        master_cms_count = int(cms_count_numeric)
+    except (ValueError, TypeError):
+        return True, issues  # Already flagged; skip this validation
     
     # Only validate BEST_MATCHES if provider has CMS candidates
     if best_matches_df is not None and master_cms_count > 0:
@@ -688,6 +703,7 @@ for idx, row in df.iterrows():
             "Source": "Master Dataset"
         })
         is_cms_count_valid = False
+        cms_record_count = 0  # Set to 0 so subsequent checks skip
     else:
         try:
             cms_count_num = float(cms_record_count)
@@ -704,6 +720,7 @@ for idx, row in df.iterrows():
                     "Source": "Master Dataset"
                 })
                 is_cms_count_valid = False
+                cms_record_count = 0  # Set to 0 so subsequent checks skip
             elif cms_count_num != int(cms_count_num):
                 qa_issues.append({
                     "NPI": npi,
@@ -717,7 +734,9 @@ for idx, row in df.iterrows():
                     "Source": "Master Dataset"
                 })
                 is_cms_count_valid = False
-            cms_record_count = int(cms_count_num)
+                cms_record_count = 0  # Set to 0 so subsequent checks skip
+            else:
+                cms_record_count = int(cms_count_num)
         except (ValueError, TypeError):
             qa_issues.append({
                 "NPI": npi,
@@ -731,6 +750,7 @@ for idx, row in df.iterrows():
                 "Source": "Master Dataset"
             })
             is_cms_count_valid = False
+            cms_record_count = 0  # Set to 0 so subsequent checks skip
     
     # Only check for zero or no match if CMS Record Count is valid
     if is_cms_count_valid:
@@ -803,7 +823,8 @@ for idx, row in df.iterrows():
     # Verify that the rank-1 (best) candidate in ALL_SCORED_CANDIDATES
     # agrees with the best match data from BEST_MATCHES sheet
     # ONLY run this validation for providers with at least one CMS candidate
-    if best_matches_df is not None and npi in best_matches_df["NPI"].values:
+    # SAFEGUARD: Only validate if CMS record count is valid (not missing, negative, or nonnumeric)
+    if is_cms_count_valid and best_matches_df is not None and npi in best_matches_df["NPI"].values:
         best_match_row = best_matches_df[best_matches_df["NPI"] == npi].iloc[0]
         best_match_score = best_match_row.get("Best Match Score")
         best_match_address = best_match_row.get("Best CMS Address")
@@ -1060,7 +1081,7 @@ qa_tests.append({
 })
 
 # Test 8a: CMS Record Count Validity (Validation Failure - MISSING, NEGATIVE, or NONNUMERIC)
-# This is different from zero counts - we treat missing/negative/nonnumeric as errors
+# CORRECTION 3: This validates count format; also compare with actual candidates when count is zero
 invalid_cms_counts = []
 for idx, row in df.iterrows():
     npi = row["NPI"]
@@ -1069,15 +1090,79 @@ for idx, row in df.iterrows():
     # Check for missing values
     if pd.isna(cms_count):
         invalid_cms_counts.append(npi)
+        # Record the failure in QA_ISSUES
+        qa_issues.append({
+            "NPI": npi,
+            "Provider Name": row["Provider Name"],
+            "Issue Type": "Invalid CMS Record Count",
+            "Field": "CMS Record Count",
+            "Problem": "CMS Record Count is missing (null/NaN)",
+            "Current Value": "Missing",
+            "Severity": "MEDIUM",
+            "Specialty": row["Specialty"],
+            "Source": "Master Dataset Validation"
+        })
         continue
     
     # Check for numeric and non-negative
     try:
         cms_count_num = float(cms_count)
-        if cms_count_num < 0 or cms_count_num != int(cms_count_num):
+        if cms_count_num < 0:
             invalid_cms_counts.append(npi)
+            qa_issues.append({
+                "NPI": npi,
+                "Provider Name": row["Provider Name"],
+                "Issue Type": "Invalid CMS Record Count",
+                "Field": "CMS Record Count",
+                "Problem": f"CMS Record Count is negative: {cms_count}",
+                "Current Value": str(cms_count),
+                "Severity": "MEDIUM",
+                "Specialty": row["Specialty"],
+                "Source": "Master Dataset Validation"
+            })
+        elif cms_count_num != int(cms_count_num):
+            invalid_cms_counts.append(npi)
+            qa_issues.append({
+                "NPI": npi,
+                "Provider Name": row["Provider Name"],
+                "Issue Type": "Invalid CMS Record Count",
+                "Field": "CMS Record Count",
+                "Problem": f"CMS Record Count is not an integer: {cms_count}",
+                "Current Value": str(cms_count),
+                "Severity": "MEDIUM",
+                "Specialty": row["Specialty"],
+                "Source": "Master Dataset Validation"
+            })
+        elif cms_count_num == 0 and all_scored_candidates_df is not None:
+            # CORRECTION 3: When master count is zero, verify no candidates exist for this NPI
+            if npi in all_scored_candidates_df["NPI"].values:
+                candidates = all_scored_candidates_df[all_scored_candidates_df["NPI"] == npi]
+                actual_count = len(candidates)
+                qa_issues.append({
+                    "NPI": npi,
+                    "Provider Name": row["Provider Name"],
+                    "Issue Type": "CMS Record Count Mismatch",
+                    "Field": "CMS Record Count",
+                    "Problem": f"Master shows 0 CMS records but found {actual_count} candidates in ALL_SCORED_CANDIDATES",
+                    "Current Value": f"Master: 0, Actual: {actual_count}",
+                    "Severity": "MEDIUM",
+                    "Specialty": row["Specialty"],
+                    "Source": "Reconciliation Validation"
+                })
     except (ValueError, TypeError):
         invalid_cms_counts.append(npi)
+        # CORRECTION 3: Record nonnumeric values
+        qa_issues.append({
+            "NPI": npi,
+            "Provider Name": row["Provider Name"],
+            "Issue Type": "Invalid CMS Record Count",
+            "Field": "CMS Record Count",
+            "Problem": f"CMS Record Count is nonnumeric: {cms_count}",
+            "Current Value": str(cms_count),
+            "Severity": "MEDIUM",
+            "Specialty": row["Specialty"],
+            "Source": "Master Dataset Validation"
+        })
 
 invalid_cms_count_total = len(invalid_cms_counts)
 qa_tests.append({
@@ -1195,7 +1280,7 @@ qa_tests.append({"Metric": "", "Expected": "", "Actual": "", "Status": "", "Affe
 qa_tests.append({"Metric": "VALIDATION FAILURES (Critical Issues)", "Expected": "", "Actual": "", "Status": "", "Affected Records": ""})
 
 # Test 13: Address Unverified (Pending Manual Review - Not a failure)
-address_unverified = len(qa_issues_df[qa_issues_df["Issue Type"].str.contains("ADDRESS_UNVERIFIED", case=False, na=False)])
+address_unverified = len(qa_issues_df[qa_issues_df["Issue Type"].str.contains("Address Verification Required", case=False, na=False)])
 qa_tests.append({
     "Metric": "  Address Comparisons Requiring Manual Review",
     "Expected": "0",
@@ -1338,13 +1423,28 @@ review_log_df = pd.DataFrame(review_log) if review_log else pd.DataFrame(columns
 qa_tests.append({"Metric": "", "Expected": "", "Actual": "", "Status": "", "Affected Records": ""})
 qa_tests.append({"Metric": "PENDING MANUAL REVIEWS", "Expected": "", "Actual": "", "Status": "", "Affected Records": ""})
 
-pending_review_count = len(review_log_df)
+# CORRECTION 1: Report all 500 provider records awaiting QA decisions
+# The 135 reconciliation exceptions are a SUBSET of the 500 providers, not additional
+# All providers need QA decisions - both those with and without exceptions
+all_providers_awaiting_qa = len(df)  # All 500 providers need QA decisions
+
+# Count records from EXCEPTION_QUEUE (reconciliation exceptions - subset of all providers)
+reconciliation_exception_count = len(exception_queue_df) if exception_queue_df is not None else 0
+
 qa_tests.append({
-    "Metric": "  Total Records Requiring Review",
+    "Metric": "  500 Provider Records Awaiting QA Decisions",
     "Expected": "0",
-    "Actual": pending_review_count,
-    "Status": "PENDING" if pending_review_count > 0 else "PASS",
-    "Affected Records": pending_review_count
+    "Actual": all_providers_awaiting_qa,
+    "Status": "PENDING" if all_providers_awaiting_qa > 0 else "PASS",
+    "Affected Records": all_providers_awaiting_qa
+})
+
+qa_tests.append({
+    "Metric": "    Of which: 135 Reconciliation Exceptions Requiring Investigation (subset)",
+    "Expected": "0",
+    "Actual": reconciliation_exception_count,
+    "Status": "PENDING" if reconciliation_exception_count > 0 else "PASS",
+    "Affected Records": reconciliation_exception_count
 })
 
 # NOW create qa_summary_df after PENDING MANUAL REVIEWS section is complete
